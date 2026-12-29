@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.venv/
+.venv/
+venv/
+.pytest_cache/
+backend/ml/artifacts/*.joblib
+backend/ml/artifacts/*.csv
+backend/ml/artifacts/*.json
+
+# Node
+node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
