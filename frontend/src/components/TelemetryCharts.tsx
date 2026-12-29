@@ -3,6 +3,7 @@ import {
   Area,
   AreaChart,
   CartesianGrid,
+  Legend,
   Line,
   LineChart,
   ReferenceLine,
@@ -17,7 +18,7 @@ interface Props {
   history: HistoryPoint[]
 }
 
-type TabKey = 'powertrain' | 'electrical' | 'thermal'
+type TabKey = 'powertrain' | 'electrical' | 'ekf' | 'thermal'
 
 export const TelemetryCharts: React.FC<Props> = ({ history }) => {
   const [tab, setTab] = useState<TabKey>('powertrain')
@@ -41,6 +42,9 @@ export const TelemetryCharts: React.FC<Props> = ({ history }) => {
           <button className={tab === 'electrical' ? 'active' : ''} onClick={() => setTab('electrical')}>
             FOC &amp; BMS
           </button>
+          <button className={tab === 'ekf' ? 'active' : ''} onClick={() => setTab('ekf')}>
+            Dual EKF
+          </button>
           <button className={tab === 'thermal' ? 'active' : ''} onClick={() => setTab('thermal')}>
             Thermal &amp; Load
           </button>
@@ -52,7 +56,7 @@ export const TelemetryCharts: React.FC<Props> = ({ history }) => {
           <div className="chart-box">
             <div className="chart-label">
               <span>DC Bus Power (kW)</span>
-              <span className="text-emerald">Below 0 = Regen Braking</span>
+              <span className="text-emerald">Below 0 = Regen / Charge</span>
             </div>
             <ResponsiveContainer width="100%" height={175}>
               <AreaChart data={history}>
@@ -120,6 +124,47 @@ export const TelemetryCharts: React.FC<Props> = ({ history }) => {
                 <Tooltip contentStyle={tooltipStyle} />
                 <Line yAxisId="v" type="monotone" dataKey="pack_voltage_v" name="Voltage (V)" stroke="#f59e0b" dot={false} strokeWidth={2} isAnimationActive={false} />
                 <Line yAxisId="s" type="monotone" dataKey="soc_pct" name="SOC (%)" stroke="#10b981" dot={false} strokeWidth={2} isAnimationActive={false} />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      )}
+
+      {tab === 'ekf' && (
+        <div className="charts-grid">
+          <div className="chart-box">
+            <div className="chart-label">
+              <span>BMS EKF SOC Convergence (%)</span>
+              <span className="text-emerald">True vs. EKF vs. Coulomb</span>
+            </div>
+            <ResponsiveContainer width="100%" height={175}>
+              <LineChart data={history}>
+                <CartesianGrid stroke="#1e2d40" strokeDasharray="3 3" />
+                <XAxis dataKey="t" stroke="#64748b" fontSize={10} unit="s" />
+                <YAxis stroke="#64748b" fontSize={10} domain={['auto', 'auto']} />
+                <Tooltip contentStyle={tooltipStyle} />
+                <Legend wrapperStyle={{ fontSize: 10 }} />
+                <Line type="monotone" dataKey="soc_pct" name="True SOC" stroke="#10b981" dot={false} strokeWidth={2} isAnimationActive={false} />
+                <Line type="monotone" dataKey="soc_ekf_pct" name="EKF Est." stroke="#22d3ee" dot={false} strokeWidth={2} isAnimationActive={false} />
+                <Line type="monotone" dataKey="soc_coulomb_pct" name="Coulomb (Biased)" stroke="#f59e0b" strokeDasharray="4 3" dot={false} strokeWidth={1.6} isAnimationActive={false} />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+
+          <div className="chart-box">
+            <div className="chart-label">
+              <span>Localization Error (m) — EKF vs. Odom</span>
+              <span className="text-purple">Odometry + IMU + LiDAR</span>
+            </div>
+            <ResponsiveContainer width="100%" height={175}>
+              <LineChart data={history}>
+                <CartesianGrid stroke="#1e2d40" strokeDasharray="3 3" />
+                <XAxis dataKey="t" stroke="#64748b" fontSize={10} unit="s" />
+                <YAxis stroke="#64748b" fontSize={10} />
+                <Tooltip contentStyle={tooltipStyle} />
+                <Legend wrapperStyle={{ fontSize: 10 }} />
+                <Line type="monotone" dataKey="err_odom_m" name="Dead-Reckoning Drift (m)" stroke="#f59e0b" dot={false} strokeWidth={2} isAnimationActive={false} />
+                <Line type="monotone" dataKey="err_ekf_m" name="EKF Fused Error (m)" stroke="#e879f9" dot={false} strokeWidth={2} isAnimationActive={false} />
               </LineChart>
             </ResponsiveContainer>
           </div>

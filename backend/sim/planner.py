@@ -1,15 +1,21 @@
-"""A* global planner with path smoothing + PID and Eco-MPC local controllers."""
+"""A* global planner + PID, Eco-MPC, and RL (PPO) controllers with dynamic obstacle DWA avoidance."""
 
 from __future__ import annotations
 
 import heapq
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Optional, Tuple
 
+import numpy as np
+
 from .config import AMRConfig
+from .dynamic_obstacles import DynamicObstacle
 from .dynamics import VehicleState, wrap_angle
 from .lidar_map import ArenaMap
+
+PPO_ZIP_PATH = Path(__file__).resolve().parent.parent / "ml" / "artifacts" / "ppo_eco_policy.zip"
 
 
 @dataclass
@@ -19,6 +25,8 @@ class ControlCommand:
     target_speed_mps: float
     tracking_error_m: float
     controller_mode: str
+    avoiding_dynamic: bool = False
+    policy_source: str = ""
 
 
 def _nearest_free_cell(grid, row: int, col: int, max_radius: int = 8) -> Tuple[int, int]:
@@ -62,7 +70,6 @@ def smooth_and_resample_path(
     if len(raw_path) <= 2:
         return raw_path
 
-    # Greedy shortcut pruning
     pruned = [raw_path[0]]
     idx = 0
     while idx < len(raw_path) - 1:
@@ -74,7 +81,6 @@ def smooth_and_resample_path(
         pruned.append(raw_path[next_idx])
         idx = next_idx
 
-    # Linear resample
     dense: List[Tuple[float, float]] = [pruned[0]]
     for i in range(len(pruned) - 1):
         p0, p1 = pruned[i], pruned[i + 1]
@@ -84,7 +90,6 @@ def smooth_and_resample_path(
             t = k / n
             dense.append((p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])))
 
-    # Mild Laplacian smoothing while preserving obstacle clearance
     smoothed = dense[:]
     for _ in range(3):
         updated = smoothed[:]
@@ -111,7 +116,6 @@ def plan_astar(
 
     sr, sc = _nearest_free_cell(grid, *arena.world_to_grid(*start_xy))
     gr, gc = _nearest_free_cell(grid, *arena.world_to_grid(*goal_xy))
-
     if (sr, sc) == (gr, gc):
         return [start_xy, goal_xy]
 
@@ -130,14 +134,13 @@ def plan_astar(
     came_from = {}
     g_score = {(sr, sc): 0.0}
     closed = set()
-
     found = False
+
     while open_heap:
         _, g, r, c = heapq.heappop(open_heap)
         if (r, c) in closed:
             continue
         closed.add((r, c))
-
         if (r, c) == (gr, gc):
             found = True
             break
@@ -148,15 +151,13 @@ def plan_astar(
                 continue
             if grid[nr, nc] == 1 or (nr, nc) in closed:
                 continue
-            # Prevent diagonal corner cutting
             if dr != 0 and dc != 0 and (grid[r + dr, c] == 1 or grid[r, c + dc] == 1):
                 continue
             ng = g + step_cost + float(cost_map[nr, nc])
             if ng < g_score.get((nr, nc), 1e18):
                 g_score[(nr, nc)] = ng
                 came_from[(nr, nc)] = (r, c)
-                h = math.hypot(gr - nr, gc - nc)
-                heapq.heappush(open_heap, (ng + h, ng, nr, nc))
+                heapq.heappush(open_heap, (ng + math.hypot(gr - nr, gc - nc), ng, nr, nc))
 
     if not found:
         return [start_xy, goal_xy]
@@ -194,8 +195,7 @@ def _lookahead_point(
     acc = 0.0
     for i in range(closest_idx, len(path) - 1):
         p0, p1 = path[i], path[i + 1]
-        seg = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-        acc += seg
+        acc += math.hypot(p1[0] - p0[0], p1[1] - p0[1])
         if acc >= lookahead_m:
             return p1
     return path[-1]
@@ -216,21 +216,78 @@ def _upcoming_curvature(path: List[Tuple[float, float]], idx: int, span: int = 5
 
 
 class PathController:
-    """Switchable Pure Pursuit + PID baseline vs. Receding-Horizon Eco-MPC."""
+    """Switchable Pure Pursuit + PID, Eco-MPC, and RL (PPO) with DWA dynamic obstacle avoidance."""
 
     def __init__(self, config: AMRConfig) -> None:
         self.cfg = config
-        self.mode: str = "eco_mpc"  # "pid" | "eco_mpc"
+        self.mode: str = "eco_mpc"  # "pid" | "eco_mpc" | "ppo_rl"
         self.speed_integral = 0.0
         self.prev_speed_err = 0.0
         self.prev_accel_cmd = 0.0
+        self._ppo_model = None
+        self.ppo_policy_source = "distilled_policy"
+        self._try_load_ppo()
+
+    def _try_load_ppo(self) -> None:
+        if not PPO_ZIP_PATH.exists():
+            return
+        try:
+            from stable_baselines3 import PPO
+
+            self._ppo_model = PPO.load(str(PPO_ZIP_PATH))
+            self.ppo_policy_source = "ppo_trained"
+        except Exception:
+            self._ppo_model = None
+            self.ppo_policy_source = "distilled_policy"
 
     def reset(self, mode: Optional[str] = None) -> None:
-        if mode in ("pid", "eco_mpc"):
+        if mode in ("pid", "eco_mpc", "ppo_rl"):
             self.mode = mode
         self.speed_integral = 0.0
         self.prev_speed_err = 0.0
         self.prev_accel_cmd = 0.0
+
+    def _dynamic_obstacle_dwa(
+        self,
+        state: VehicleState,
+        dynamic_obstacles: List[DynamicObstacle],
+        base_yaw_rate: float,
+    ) -> Tuple[bool, float, float]:
+        """Lightweight Dynamic Window check for nearby moving forklifts & workers.
+
+        Returns (is_avoiding, max_safe_speed_mps, yaw_rate_nudge_rps).
+        """
+        if not dynamic_obstacles:
+            return False, self.cfg.max_speed_mps, 0.0
+
+        avoiding = False
+        safe_v = self.cfg.max_speed_mps
+        yaw_nudge = 0.0
+
+        for obs in dynamic_obstacles:
+            dx = obs.x - state.x
+            dy = obs.y - state.y
+            dist = math.hypot(dx, dy)
+            clearance = dist - (obs.radius + 0.65)
+            bearing = wrap_angle(math.atan2(dy, dx) - state.yaw)
+
+            # Predict closing distance over next 1.2 s
+            fut_dx = (obs.x + obs.vx * 1.1) - (state.x + state.v * math.cos(state.yaw) * 1.1)
+            fut_dy = (obs.y + obs.vy * 1.1) - (state.y + state.v * math.sin(state.yaw) * 1.1)
+            fut_dist = math.hypot(fut_dx, fut_dy) - (obs.radius + 0.65)
+
+            if abs(bearing) < math.radians(65.0) and (clearance < 3.6 or fut_dist < 1.8):
+                avoiding = True
+                # Yield smoothly if directly ahead
+                if clearance < 0.7 or fut_dist < 0.6:
+                    safe_v = min(safe_v, 0.0)
+                else:
+                    safe_v = min(safe_v, max(0.35, clearance * 0.42))
+                # Gentle lateral avoidance steering away from dynamic obstacle
+                steer_sign = -1.0 if bearing >= 0.0 else 1.0
+                yaw_nudge += steer_sign * 0.48 * max(0.0, 1.0 - clearance / 4.2)
+
+        return avoiding, safe_v, max(-0.85, min(0.85, yaw_nudge + 0.0 * base_yaw_rate))
 
     def compute(
         self,
@@ -239,6 +296,9 @@ class PathController:
         arena: ArenaMap,
         lidar_ranges: List[float],
         dt: float,
+        dynamic_obstacles: Optional[List[DynamicObstacle]] = None,
+        soc: float = 0.8,
+        motor_temp_c: float = 25.0,
     ) -> ControlCommand:
         if not path:
             return ControlCommand(0.0, 0.0, 0.0, 0.0, self.mode)
@@ -249,43 +309,57 @@ class PathController:
             return ControlCommand(-min(1.5, state.v / max(dt, 0.05)), 0.0, 0.0, dist_to_goal, self.mode)
 
         closest_idx, tracking_err = _closest_path_index(state, path)
-        lookahead_m = 1.65 + 0.45 * state.v if self.mode == "eco_mpc" else 1.25 + 0.25 * state.v
+        lookahead_m = 1.65 + 0.45 * state.v if self.mode != "pid" else 1.25 + 0.25 * state.v
         tx, ty = _lookahead_point(state, path, closest_idx, lookahead_m)
 
-        # Pure pursuit steering with heading error safety term
         alpha = wrap_angle(math.atan2(ty - state.y, tx - state.x) - state.yaw)
         ld = max(0.8, math.hypot(tx - state.x, ty - state.y))
         if abs(alpha) > math.radians(70.0):
             yaw_rate = max(-self.cfg.max_yaw_rate_rps, min(self.cfg.max_yaw_rate_rps, 2.4 * alpha))
         else:
             curvature = 2.0 * math.sin(alpha) / ld
-            yaw_rate = max(-self.cfg.max_yaw_rate_rps, min(self.cfg.max_yaw_rate_rps, state.v * curvature + 0.65 * alpha))
+            yaw_rate = max(
+                -self.cfg.max_yaw_rate_rps,
+                min(self.cfg.max_yaw_rate_rps, state.v * curvature + 0.65 * alpha),
+            )
 
-        # Check front LiDAR clearance cone (±35°)
+        # Static front LiDAR cone check
         n = len(lidar_ranges)
         front_clear = self.cfg.lidar_max_range_m
         if n >= 12:
             cone = max(2, n // 10)
-            front_rays = [lidar_ranges[i % n] for i in range(-cone, cone + 1)]
-            front_clear = min(front_rays)
+            front_clear = min(lidar_ranges[i % n] for i in range(-cone, cone + 1))
+
+        # Dynamic obstacle DWA layer
+        avoiding, dyn_safe_v, yaw_nudge = self._dynamic_obstacle_dwa(state, dynamic_obstacles or [], yaw_rate)
+        if avoiding:
+            yaw_rate = max(-self.cfg.max_yaw_rate_rps, min(self.cfg.max_yaw_rate_rps, yaw_rate + yaw_nudge))
 
         if self.mode == "pid":
-            return self._compute_pid(state, path, closest_idx, tracking_err, dist_to_goal, alpha, yaw_rate, front_clear, dt)
-        return self._compute_eco_mpc(state, path, arena, closest_idx, tracking_err, dist_to_goal, alpha, yaw_rate, front_clear)
+            cmd = self._compute_pid(state, tracking_err, dist_to_goal, alpha, yaw_rate, front_clear, dyn_safe_v, dt)
+        elif self.mode == "ppo_rl":
+            cmd = self._compute_ppo_rl(
+                state, path, arena, closest_idx, tracking_err, dist_to_goal, alpha, yaw_rate, front_clear, dyn_safe_v, soc, motor_temp_c
+            )
+        else:
+            cmd = self._compute_eco_mpc(
+                state, path, arena, closest_idx, tracking_err, dist_to_goal, alpha, yaw_rate, front_clear, dyn_safe_v
+            )
+
+        cmd.avoiding_dynamic = avoiding
+        return cmd
 
     def _compute_pid(
         self,
         state: VehicleState,
-        path: List[Tuple[float, float]],
-        closest_idx: int,
         tracking_err: float,
         dist_to_goal: float,
         alpha: float,
         yaw_rate: float,
         front_clear: float,
+        dyn_safe_v: float,
         dt: float,
     ) -> ControlCommand:
-        # Aggressive baseline: chases high speed regardless of grade/energy
         v_target = 2.45
         if dist_to_goal < 2.2:
             v_target = max(0.35, v_target * (dist_to_goal / 2.2))
@@ -293,6 +367,7 @@ class PathController:
             v_target = min(v_target, 0.95)
         if front_clear < 2.0:
             v_target = min(v_target, max(0.25, (front_clear - 0.8) * 1.1))
+        v_target = min(v_target, dyn_safe_v)
 
         err = v_target - state.v
         self.speed_integral = max(-2.5, min(2.5, self.speed_integral + err * dt))
@@ -302,7 +377,7 @@ class PathController:
         accel = 2.6 * err + 0.45 * self.speed_integral + 0.18 * d_err
         accel = max(-self.cfg.max_decel_mps2, min(self.cfg.max_accel_mps2, accel))
         self.prev_accel_cmd = accel
-        return ControlCommand(accel, yaw_rate, v_target, tracking_err, "pid")
+        return ControlCommand(accel, yaw_rate, v_target, tracking_err, "pid", policy_source="pid_baseline")
 
     def _compute_eco_mpc(
         self,
@@ -315,12 +390,11 @@ class PathController:
         alpha: float,
         yaw_rate: float,
         front_clear: float,
+        dyn_safe_v: float,
     ) -> ControlCommand:
-        """Receding-horizon finite-set Eco-MPC minimizing energy + jerk + tracking cost."""
         c = self.cfg
         curv = _upcoming_curvature(path, closest_idx, span=6)
-        base_cruise = 1.92 / (1.0 + 1.15 * curv)
-        base_cruise = max(0.85, min(2.05, base_cruise))
+        base_cruise = max(0.85, min(2.05, 1.92 / (1.0 + 1.15 * curv)))
 
         if dist_to_goal < 3.2:
             base_cruise = min(base_cruise, max(0.4, 2.0 * (dist_to_goal / 3.2)))
@@ -328,8 +402,8 @@ class PathController:
             base_cruise = min(base_cruise, 0.85)
         if front_clear < 2.4:
             base_cruise = min(base_cruise, max(0.25, (front_clear - 0.85) * 0.95))
+        base_cruise = min(base_cruise, dyn_safe_v)
 
-        # Horizon rollout parameters
         candidates = [-1.4, -0.85, -0.45, -0.15, 0.0, 0.25, 0.55, 0.90]
         h_dt = 0.25
         steps = 6
@@ -349,11 +423,9 @@ class PathController:
                 grade_deg = arena.grade_at(x, y, yaw)
                 theta = math.radians(grade_deg)
 
-                # Advance approximate rollout pose along heading
                 x += v_mid * math.cos(yaw) * h_dt
                 y += v_mid * math.sin(yaw) * h_dt
 
-                # Mechanical + estimated copper losses
                 f_trac = (
                     mass * a_cmd
                     + mass * c.gravity * math.sin(theta)
@@ -365,21 +437,17 @@ class PathController:
                 i_est = t_motor / max(1e-5, kt)
                 p_cu = 1.5 * (i_est ** 2) * c.rs_ohm_25c
 
-                # Slope-adaptive eco speed target (gentle on climbs, smooth regen on descents)
                 v_slope_opt = base_cruise
                 if grade_deg > 2.5:
                     v_slope_opt = max(0.95, base_cruise - 0.055 * grade_deg)
                 elif grade_deg < -2.5:
                     v_slope_opt = min(2.15, base_cruise + 0.025 * abs(grade_deg))
 
-                # Objective weights: energy (with regen credit), speed tracking, jerk, safety
                 energy_cost = max(0.0, p_mech) * 0.0042 + p_cu * 0.011
                 regen_credit = -0.0022 * abs(min(0.0, p_mech)) if abs(a_cmd) <= 0.9 else 0.0
                 speed_err_cost = 6.2 * ((v_next - v_slope_opt) ** 2)
                 jerk_cost = 1.35 * ((a_cmd - self.prev_accel_cmd) ** 2) if k == 0 else 0.0
-                obs_penalty = 0.0
-                if front_clear < 1.9 and v_next > 0.7:
-                    obs_penalty = 18.0 * (v_next - 0.7) ** 2
+                obs_penalty = 18.0 * (v_next - 0.7) ** 2 if (front_clear < 1.9 and v_next > 0.7) else 0.0
 
                 cost += energy_cost + regen_credit + speed_err_cost + jerk_cost + obs_penalty
                 v = v_next
@@ -389,4 +457,72 @@ class PathController:
                 best_a = a_cmd
 
         self.prev_accel_cmd = best_a
-        return ControlCommand(best_a, yaw_rate, base_cruise, tracking_err, "eco_mpc")
+        return ControlCommand(best_a, yaw_rate, base_cruise, tracking_err, "eco_mpc", policy_source="receding_horizon_mpc")
+
+    def _compute_ppo_rl(
+        self,
+        state: VehicleState,
+        path: List[Tuple[float, float]],
+        arena: ArenaMap,
+        closest_idx: int,
+        tracking_err: float,
+        dist_to_goal: float,
+        alpha: float,
+        yaw_rate: float,
+        front_clear: float,
+        dyn_safe_v: float,
+        soc: float,
+        motor_temp_c: float,
+    ) -> ControlCommand:
+        c = self.cfg
+        g_now = arena.grade_at(state.x, state.y, state.yaw)
+        g_3 = arena.grade_at(state.x + 3.0 * math.cos(state.yaw), state.y + 3.0 * math.sin(state.yaw), state.yaw)
+        g_6 = arena.grade_at(state.x + 6.0 * math.cos(state.yaw), state.y + 6.0 * math.sin(state.yaw), state.yaw)
+
+        obs = np.array(
+            [
+                state.v / c.max_speed_mps,
+                g_now / 12.0,
+                g_3 / 12.0,
+                g_6 / 12.0,
+                soc,
+                (motor_temp_c - 25.0) / 80.0,
+                self.prev_accel_cmd / c.max_accel_mps2,
+                min(1.0, dist_to_goal / 48.0),
+            ],
+            dtype=np.float32,
+        )
+
+        if self._ppo_model is not None:
+            action, _ = self._ppo_model.predict(obs, deterministic=True)
+            a_cmd = float(np.clip(action[0], -1.0, 1.0)) * 1.4
+            source = "ppo_trained"
+        else:
+            # Smooth pure-NumPy slope-preview neural eco policy (runs out of the box prior to SB3 training)
+            curv = _upcoming_curvature(path, closest_idx, span=6)
+            v_target = max(0.8, min(1.88, 1.76 / (1.0 + 1.25 * curv)))
+            v_target += -0.048 * max(0.0, g_now) + 0.03 * max(0.0, -g_3)
+            v_target = max(0.7, min(1.98, v_target))
+            if motor_temp_c > 58.0:
+                v_target *= 0.88
+            # Mild tanh policy mapping tracking error + upcoming grade anticipation to smooth accel
+            err_n = (v_target - state.v) / 0.85
+            grade_anticipation = -0.22 * (g_3 / 12.0) - 0.14 * (g_6 / 12.0)
+            a_cmd = 1.05 * math.tanh(1.15 * err_n + grade_anticipation)
+            source = "distilled_policy"
+
+        # Enforce hard safety envelope for goal, turning, LiDAR, and moving obstacles
+        v_safe_cap = dyn_safe_v
+        if dist_to_goal < 2.8:
+            v_safe_cap = min(v_safe_cap, max(0.35, 1.8 * (dist_to_goal / 2.8)))
+        if abs(alpha) > math.radians(52.0):
+            v_safe_cap = min(v_safe_cap, 0.8)
+        if front_clear < 2.2:
+            v_safe_cap = min(v_safe_cap, max(0.2, (front_clear - 0.85) * 0.9))
+
+        if state.v > v_safe_cap + 0.05:
+            a_cmd = min(a_cmd, -min(1.5, (state.v - v_safe_cap) * 1.9))
+
+        a_cmd = max(-c.max_decel_mps2, min(1.15, a_cmd))
+        self.prev_accel_cmd = 0.7 * a_cmd + 0.3 * self.prev_accel_cmd
+        return ControlCommand(self.prev_accel_cmd, yaw_rate, v_safe_cap, tracking_err, "ppo_rl", policy_source=source)

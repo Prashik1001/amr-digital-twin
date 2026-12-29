@@ -652,3 +652,43 @@ input[type='range'] {
 .text-purple {
   color: var(--purple);
 }
+
+/* Confusion matrix */
+.cm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-size: 11px;
+  margin-top: 8px;
+}
+
+.cm-table th,
+.cm-table td {
+  padding: 7px 6px;
+  border: 1px solid var(--border);
+  text-align: center;
+}
+
+.cm-table th {
+  background: #0b121c;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.forecast-box {
+  margin-top: 9px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: #0b121c;
+  border: 1px solid var(--border);
+}
+
+.forecast-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 4px;
+}

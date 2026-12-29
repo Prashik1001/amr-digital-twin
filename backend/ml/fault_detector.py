@@ -11,7 +11,7 @@ from typing import Dict, List, Sequence
 import joblib
 import numpy as np
 from sklearn.ensemble import IsolationForest, RandomForestClassifier
-from sklearn.metrics import classification_report, f1_score
+from sklearn.metrics import classification_report, confusion_matrix, f1_score
 from sklearn.model_selection import train_test_split
 
 from sim.faults import FAULT_LABELS, FaultType
@@ -90,11 +90,25 @@ class FaultDetector:
         joblib.dump(rf, RF_PATH)
         joblib.dump(iso, ISO_PATH)
 
+        classes_sorted = sorted(list(set(y_rows)))
+        cm = confusion_matrix(y_test, y_pred, labels=classes_sorted).tolist()
+        per_class = {}
+        for cls in classes_sorted:
+            cls_rep = report.get(cls, {})
+            per_class[cls] = {
+                "precision": round(float(cls_rep.get("precision", 0.0)), 3),
+                "recall": round(float(cls_rep.get("recall", 0.0)), 3),
+                "f1": round(float(cls_rep.get("f1-score", 0.0)), 3),
+                "support": int(cls_rep.get("support", 0)),
+            }
+
         metrics = {
             "macro_f1": round(macro_f1, 4),
             "accuracy": round(float(report.get("accuracy", 0.0)), 4),
             "num_samples": int(len(y)),
-            "classes": sorted(list(set(y_rows))),
+            "classes": classes_sorted,
+            "confusion_matrix": cm,
+            "per_class": per_class,
             "feature_importances": {
                 name: round(float(val), 4) for name, val in zip(FEATURE_NAMES, rf.feature_importances_)
             },

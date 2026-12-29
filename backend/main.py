@@ -13,14 +13,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ml.fault_detector import FaultDetector
+from ml.forecaster import ThermalRULForecaster
 from sim.engine import DigitalTwinEngine
 from sim.faults import FAULT_LABELS, FaultType
 from sim.lidar_map import PRESETS
 
 app = FastAPI(
     title="AMR / Traction-Drive Digital Twin API",
-    version="1.0.0",
-    description="Coupled Mechanical + PMSM FOC + Li-ion BMS + Robotics A*/Eco-MPC + AI Diagnostics",
+    version="2.0.0",
+    description="Dual EKF • Dynamic DWA & CC-CV Dock • PID vs Eco-MPC vs RL (PPO) • AI Diagnostics & Thermal Forecasting",
 )
 
 app.add_middleware(
@@ -33,19 +34,23 @@ app.add_middleware(
 
 engine = DigitalTwinEngine(preset="warehouse")
 detector = FaultDetector()
+forecaster = ThermalRULForecaster(config=engine.cfg)
 
 
 def _public_snapshot(snap: dict) -> dict:
     payload = {k: v for k, v in snap.items() if k != "raw_features"}
-    payload["ai_health"] = detector.predict(list(engine.feature_buffer))
+    window = list(engine.feature_buffer)
+    payload["ai_health"] = detector.predict(window)
+    payload["forecast"] = forecaster.forecast(window, horizon_s=30.0)
     return payload
 
 
 class ControlRequest(BaseModel):
-    action: Optional[Literal["play", "pause", "step", "reset", "replan"]] = None
-    controller: Optional[Literal["pid", "eco_mpc"]] = None
+    action: Optional[Literal["play", "pause", "step", "reset", "replan", "dock", "drain_soc"]] = None
+    controller: Optional[Literal["pid", "eco_mpc", "ppo_rl"]] = None
     preset: Optional[str] = None
     speed_multiplier: Optional[int] = Field(default=None, ge=1, le=6)
+    dynamic_enabled: Optional[bool] = None
     goal_x: Optional[float] = None
     goal_y: Optional[float] = None
 
@@ -80,8 +85,10 @@ class EraseRequest(BaseModel):
 def health() -> dict:
     return {
         "status": "ok",
+        "version": "2.0.0",
         "model_mode": detector.mode,
-        "model_metrics": detector.metrics,
+        "forecaster_mode": forecaster.mode,
+        "ppo_policy_source": engine.controller.ppo_policy_source,
         "preset": engine.arena.preset_name,
         "controller": engine.controller.mode,
     }
@@ -91,11 +98,7 @@ def health() -> dict:
 def list_presets() -> dict:
     return {
         "presets": [
-            {
-                "name": p.name,
-                "label": p.label,
-                "description": p.description,
-            }
+            {"name": p.name, "label": p.label, "description": p.description}
             for p in PRESETS.values()
         ],
         "fault_types": [{"id": k, "label": v} for k, v in FAULT_LABELS.items()],
@@ -112,6 +115,16 @@ def get_state() -> dict:
     }
 
 
+@app.get("/api/ml/metrics")
+def get_ml_metrics() -> dict:
+    return {
+        "model_mode": detector.mode,
+        "forecaster_mode": forecaster.mode,
+        "ppo_policy_source": engine.controller.ppo_policy_source,
+        "metrics": detector.metrics,
+    }
+
+
 @app.post("/api/control")
 def control(req: ControlRequest) -> dict:
     if req.preset is not None:
@@ -124,6 +137,9 @@ def control(req: ControlRequest) -> dict:
 
     if req.speed_multiplier is not None:
         engine.speed_multiplier = req.speed_multiplier
+
+    if req.dynamic_enabled is not None:
+        engine.dynamic_enabled = req.dynamic_enabled
 
     if req.goal_x is not None and req.goal_y is not None:
         engine.set_goal(req.goal_x, req.goal_y)
@@ -141,6 +157,10 @@ def control(req: ControlRequest) -> dict:
         engine.reset(keep_fault=True, keep_edits=True)
     elif req.action == "replan":
         engine.replan()
+    elif req.action == "dock":
+        engine.send_to_dock()
+    elif req.action == "drain_soc":
+        engine.trigger_low_soc_demo()
 
     return {
         "map": engine.arena.to_dict(),
@@ -192,7 +212,7 @@ def run_benchmark() -> dict:
 
 @app.post("/api/ml/train")
 def train_ml_model() -> dict:
-    metrics = detector.train(episodes=60)
+    metrics = detector.train(episodes=72)
     return {"status": "trained", "model_mode": detector.mode, "metrics": metrics}
 
 
@@ -200,11 +220,9 @@ def train_ml_model() -> dict:
 async def websocket_sim(ws: WebSocket) -> None:
     await ws.accept()
     try:
-        # Send immediate initial state
         await ws.send_json({"type": "init", "map": engine.arena.to_dict(), "telemetry": _public_snapshot(engine.last_telemetry)})
 
         while True:
-            # Handle any pending client commands without blocking the 20 Hz loop
             try:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=0.05)
                 if msg.get("type") == "ping":
@@ -212,9 +230,9 @@ async def websocket_sim(ws: WebSocket) -> None:
             except asyncio.TimeoutError:
                 pass
 
-            if engine.running and not engine.arrived:
+            if engine.running and (not engine.arrived or engine.mission_state == "CC_CV_CHARGE"):
                 for _ in range(engine.speed_multiplier):
-                    if engine.arrived:
+                    if engine.arrived and engine.mission_state != "CC_CV_CHARGE":
                         break
                     engine.step()
 

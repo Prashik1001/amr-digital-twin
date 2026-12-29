@@ -1,4 +1,4 @@
-export type ControllerMode = 'pid' | 'eco_mpc'
+export type ControllerMode = 'pid' | 'eco_mpc' | 'ppo_rl'
 export type EditTool = 'goal' | 'obstacle' | 'ramp_up' | 'ramp_down' | 'erase'
 export type ViewMode = '2d' | '3d'
 
@@ -22,6 +22,54 @@ export interface SlopeRamp {
   dir_x: number
   dir_y: number
   user_added: boolean
+}
+
+export interface DynamicObstacleData {
+  id: string
+  kind: 'forklift' | 'worker'
+  x: number
+  y: number
+  vx: number
+  vy: number
+  heading: number
+  radius: number
+}
+
+export interface DockData {
+  x: number
+  y: number
+  phase: 'IDLE' | 'CC' | 'CV' | 'COMPLETE'
+  cc_current_a: number
+  cv_voltage_v: number
+  target_soc_pct: number
+  charge_current_a: number
+  charge_power_kw: number
+}
+
+export interface EKFData {
+  soc_ekf_pct: number
+  soc_coulomb_pct: number
+  soc_true_pct: number
+  r0_ekf_mohm: number
+  soc_err_ekf_pct: number
+  soc_err_coulomb_pct: number
+  v_innov_v: number
+  x_ekf: number
+  y_ekf: number
+  x_odom: number
+  y_odom: number
+  err_ekf_m: number
+  err_odom_m: number
+  sigma_pos_m: number
+}
+
+export interface ThermalForecast {
+  mode: string
+  horizon_s: number
+  motor_temp_pred_c: number
+  batt_temp_pred_c: number
+  thermal_rul_min: number
+  overheat_risk: 'LOW' | 'MODERATE' | 'HIGH'
 }
 
 export interface ArenaMapData {
@@ -73,7 +121,11 @@ export interface TelemetryData {
   t: number
   running: boolean
   arrived: boolean
+  mission_state: string
+  avoiding_dynamic: boolean
+  dynamic_enabled: boolean
   controller: ControllerMode
+  ppo_policy_source: string
   preset: string
   speed_multiplier: number
   pose: {
@@ -113,6 +165,9 @@ export interface TelemetryData {
     r0_eff_mohm: number
     regen_clamped: boolean
   }
+  ekf: EKFData
+  dock: DockData
+  dynamic_obstacles: DynamicObstacleData[]
   forces: {
     traction_n: number
     grade_n: number
@@ -138,8 +193,11 @@ export interface TelemetryData {
   }
   path: [number, number][]
   trail: TrailPoint[]
+  odom_trail: [number, number][]
+  ekf_trail: [number, number][]
   lidar_points: [number, number][]
   ai_health?: AIHealth
+  forecast?: ThermalForecast
 }
 
 export interface HistoryPoint {
@@ -151,6 +209,11 @@ export interface HistoryPoint {
   iq_a: number
   pack_voltage_v: number
   soc_pct: number
+  soc_ekf_pct: number
+  soc_coulomb_pct: number
+  err_ekf_m: number
+  err_odom_m: number
+  r0_ekf_mohm: number
   motor_temp_c: number
   batt_temp_c: number
   grade_pct: number
@@ -172,6 +235,7 @@ export interface BenchmarkSide {
   tracking_error_rms_m: number
   arrived: boolean
   final_soc_pct: number
+  policy_source?: string
 }
 
 export interface BenchmarkCurvePoint {
@@ -187,11 +251,29 @@ export interface BenchmarkResult {
   fault: { fault_type: string; severity: number; label: string }
   pid: BenchmarkSide
   eco_mpc: BenchmarkSide
+  ppo_rl: BenchmarkSide
   energy_savings_pct: number
+  rl_energy_savings_pct: number
   regen_diff_wh: number
   temp_diff_c: number
   curves: {
     pid: BenchmarkCurvePoint[]
     eco_mpc: BenchmarkCurvePoint[]
+    ppo_rl: BenchmarkCurvePoint[]
+  }
+}
+
+export interface MLMetricsResponse {
+  model_mode: string
+  forecaster_mode: string
+  ppo_policy_source: string
+  metrics: {
+    macro_f1?: number
+    accuracy?: number
+    num_samples?: number
+    classes?: string[]
+    confusion_matrix?: number[][]
+    per_class?: Record<string, { precision: number; recall: number; f1: number; support: number }>
+    feature_importances?: Record<string, number>
   }
 }

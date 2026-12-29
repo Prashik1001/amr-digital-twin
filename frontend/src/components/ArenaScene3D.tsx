@@ -19,11 +19,12 @@ export const ArenaScene3D: React.FC<Props> = ({ map, telemetry, showLidar }) => 
     pathLine: THREE.Line
     trailLine: THREE.Line
     staticGroup: THREE.Group
+    dynamicGroup: THREE.Group
+    dockGroup: THREE.Group
     goalRing: THREE.Mesh
     wheels: THREE.Mesh[]
   } | null>(null)
 
-  // Initialize Three.js scene once
   useEffect(() => {
     const container = mountRef.current
     if (!container) return
@@ -49,7 +50,6 @@ export const ArenaScene3D: React.FC<Props> = ({ map, telemetry, showLidar }) => 
     controls.maxDistance = 65
     controls.update()
 
-    // Lights
     scene.add(new THREE.AmbientLight('#b8cde8', 0.75))
     const dirLight = new THREE.DirectionalLight('#ffffff', 1.1)
     dirLight.position.set(18, 30, 14)
@@ -58,31 +58,47 @@ export const ArenaScene3D: React.FC<Props> = ({ map, telemetry, showLidar }) => 
     rimLight.position.set(-10, 12, -10)
     scene.add(rimLight)
 
-    // Arena floor & grid
-    const floorGeo = new THREE.PlaneGeometry(map.width_m, map.height_m)
-    const floorMat = new THREE.MeshStandardMaterial({ color: '#0d1624', roughness: 0.9, metalness: 0.1 })
-    const floor = new THREE.Mesh(floorGeo, floorMat)
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(map.width_m, map.height_m),
+      new THREE.MeshStandardMaterial({ color: '#0d1624', roughness: 0.9, metalness: 0.1 }),
+    )
     floor.rotation.x = -Math.PI / 2
     floor.position.set(map.width_m / 2, 0, map.height_m / 2)
     scene.add(floor)
 
-    const grid = new THREE.GridHelper(Math.max(map.width_m, map.height_m), Math.max(map.width_m, map.height_m) / 2, '#2c4463', '#162436')
+    const grid = new THREE.GridHelper(
+      Math.max(map.width_m, map.height_m),
+      Math.max(map.width_m, map.height_m) / 2,
+      '#2c4463',
+      '#162436',
+    )
     grid.position.set(map.width_m / 2, 0.01, map.height_m / 2)
     scene.add(grid)
 
     const staticGroup = new THREE.Group()
-    scene.add(staticGroup)
+    const dynamicGroup = new THREE.Group()
+    const dockGroup = new THREE.Group()
+    scene.add(staticGroup, dynamicGroup, dockGroup)
 
-    // Goal ring
+    // Charging Dock Pillar
+    const pad = new THREE.Mesh(
+      new THREE.BoxGeometry(2.0, 0.08, 2.0),
+      new THREE.MeshStandardMaterial({ color: '#065f46', emissive: '#059669', emissiveIntensity: 0.35 }),
+    )
+    const pillar = new THREE.Mesh(
+      new THREE.BoxGeometry(0.45, 1.8, 0.45),
+      new THREE.MeshStandardMaterial({ color: '#10b981', roughness: 0.4, metalness: 0.5 }),
+    )
+    pillar.position.set(-0.8, 0.9, 0)
+    dockGroup.add(pad, pillar)
+
     const goalRing = new THREE.Mesh(
       new THREE.TorusGeometry(0.75, 0.11, 10, 28),
       new THREE.MeshBasicMaterial({ color: '#10b981' }),
     )
     goalRing.rotation.x = Math.PI / 2
-    goalRing.position.set(map.goal[0], 0.14, map.height_m - map.goal[1])
     scene.add(goalRing)
 
-    // AMR Robot 3D model
     const robot = new THREE.Group()
     const body = new THREE.Mesh(
       new THREE.BoxGeometry(1.15, 0.38, 0.78),
@@ -130,28 +146,15 @@ export const ArenaScene3D: React.FC<Props> = ({ map, telemetry, showLidar }) => 
     robot.add(halo)
     scene.add(robot)
 
-    // Dynamic LiDAR rays
     const lidarLines = new THREE.LineSegments(
       new THREE.BufferGeometry(),
       new THREE.LineBasicMaterial({ color: '#22d3ee', transparent: true, opacity: 0.4 }),
     )
-    scene.add(lidarLines)
+    const pathLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: '#a78bfa' }))
+    const trailLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: '#22d3ee' }))
+    scene.add(lidarLines, pathLine, trailLine)
 
-    // Planned path ribbon
-    const pathLine = new THREE.Line(
-      new THREE.BufferGeometry(),
-      new THREE.LineBasicMaterial({ color: '#a78bfa' }),
-    )
-    scene.add(pathLine)
-
-    // Driven trail
-    const trailLine = new THREE.Line(
-      new THREE.BufferGeometry(),
-      new THREE.LineBasicMaterial({ color: '#22d3ee' }),
-    )
-    scene.add(trailLine)
-
-    sceneRef.current = { scene, robot, halo, lidarLines, pathLine, trailLine, staticGroup, goalRing, wheels }
+    sceneRef.current = { scene, robot, halo, lidarLines, pathLine, trailLine, staticGroup, dynamicGroup, dockGroup, goalRing, wheels }
 
     let animId = 0
     const renderLoop = () => {
@@ -180,11 +183,9 @@ export const ArenaScene3D: React.FC<Props> = ({ map, telemetry, showLidar }) => 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Rebuild static obstacles & sloped ramps whenever map changes
   useEffect(() => {
     const ctx = sceneRef.current
     if (!ctx) return
-
     while (ctx.staticGroup.children.length > 0) {
       ctx.staticGroup.remove(ctx.staticGroup.children[0])
     }
@@ -215,35 +216,57 @@ export const ArenaScene3D: React.FC<Props> = ({ map, telemetry, showLidar }) => 
         }),
       )
       plate.position.set(r.x, Math.max(0.08, rampH * 0.25), map.height_m - r.y)
-      const slopeRad = (r.grade_deg * Math.PI) / 180
-      plate.rotation.z = slopeRad * 0.55
+      plate.rotation.z = ((r.grade_deg * Math.PI) / 180) * 0.55
       ctx.staticGroup.add(plate)
     }
 
     ctx.goalRing.position.set(map.goal[0], 0.14, map.height_m - map.goal[1])
   }, [map])
 
-  // Update robot pose, LiDAR, path, and trail on each telemetry frame
   useEffect(() => {
     const ctx = sceneRef.current
     if (!ctx) return
+
+    ctx.dockGroup.position.set(telemetry.dock.x, 0.04, map.height_m - telemetry.dock.y)
 
     const rz = map.height_m - telemetry.pose.y
     ctx.robot.position.set(telemetry.pose.x, 0, rz)
     ctx.robot.rotation.order = 'YXZ'
     ctx.robot.rotation.y = telemetry.pose.yaw
-    ctx.robot.rotation.z = (telemetry.pose.grade_deg * Math.PI) / 180 * 0.6
+    ctx.robot.rotation.z = ((telemetry.pose.grade_deg * Math.PI) / 180) * 0.6
 
-    const isRegen = telemetry.battery.power_kw < -0.02
+    const isRegen = telemetry.battery.power_kw < -0.02 || telemetry.mission_state === 'CC_CV_CHARGE'
     const isFault = telemetry.ai_health?.status === 'FAULT'
     const haloMat = ctx.halo.material as THREE.MeshBasicMaterial
-    haloMat.color.set(isFault ? '#f43f5e' : isRegen ? '#10b981' : '#22d3ee')
+    haloMat.color.set(isFault ? '#f43f5e' : telemetry.avoiding_dynamic ? '#f59e0b' : isRegen ? '#10b981' : '#22d3ee')
 
     for (const w of ctx.wheels) {
       w.rotation.z -= telemetry.pose.v * 0.3
     }
 
-    // LiDAR rays
+    // Dynamic moving obstacles in 3D
+    while (ctx.dynamicGroup.children.length > 0) {
+      ctx.dynamicGroup.remove(ctx.dynamicGroup.children[0])
+    }
+    for (const mob of telemetry.dynamic_obstacles) {
+      if (mob.kind === 'forklift') {
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(1.4, 1.15, 0.95),
+          new THREE.MeshStandardMaterial({ color: '#f59e0b', roughness: 0.45, metalness: 0.35 }),
+        )
+        mesh.position.set(mob.x, 0.58, map.height_m - mob.y)
+        mesh.rotation.y = mob.heading
+        ctx.dynamicGroup.add(mesh)
+      } else {
+        const mesh = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.32, 0.36, 1.6, 14),
+          new THREE.MeshStandardMaterial({ color: '#fb923c', roughness: 0.6 }),
+        )
+        mesh.position.set(mob.x, 0.8, map.height_m - mob.y)
+        ctx.dynamicGroup.add(mesh)
+      }
+    }
+
     ctx.lidarLines.visible = showLidar
     if (showLidar && telemetry.lidar_points.length > 0) {
       const verts: number[] = []
@@ -256,7 +279,6 @@ export const ArenaScene3D: React.FC<Props> = ({ map, telemetry, showLidar }) => 
       ctx.lidarLines.geometry = g
     }
 
-    // A* Path
     if (telemetry.path.length > 1) {
       const verts: number[] = []
       for (const [px, py] of telemetry.path) {
@@ -268,7 +290,6 @@ export const ArenaScene3D: React.FC<Props> = ({ map, telemetry, showLidar }) => 
       ctx.pathLine.geometry = g
     }
 
-    // Trail
     if (telemetry.trail.length > 1) {
       const verts: number[] = []
       for (const pt of telemetry.trail) {
@@ -286,9 +307,11 @@ export const ArenaScene3D: React.FC<Props> = ({ map, telemetry, showLidar }) => 
       <div ref={mountRef} style={{ width: '100%', height: '100%' }} />
       <div className="canvas-overlay-coord">3D Orbit View — Drag to rotate • Scroll to zoom • Right-drag to pan</div>
       <div className="canvas-overlay-badge">
-        {telemetry.battery.power_kw < -0.02
-          ? `REGEN +${Math.abs(telemetry.battery.power_kw).toFixed(2)} kW`
-          : `DRIVE ${telemetry.battery.power_kw.toFixed(2)} kW`}
+        {telemetry.mission_state === 'CC_CV_CHARGE'
+          ? `⚡ ${telemetry.dock.phase} CHARGING`
+          : telemetry.battery.power_kw < -0.02
+            ? `REGEN +${Math.abs(telemetry.battery.power_kw).toFixed(2)} kW`
+            : `DRIVE ${telemetry.battery.power_kw.toFixed(2)} kW`}
       </div>
     </div>
   )

@@ -1,0 +1,5 @@
+# Optional heavy Deep Learning & Reinforcement Learning dependencies
+# Install only when training LSTM forecaster or PPO RL agent (Codespaces / Google Colab)
+torch>=2.2.0
+gymnasium>=0.29.0
+stable-baselines3>=2.3.0

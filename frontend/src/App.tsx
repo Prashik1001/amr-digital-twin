@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   BarChart3,
+  BatteryCharging,
   Box,
   Cpu,
   Eraser,
@@ -19,6 +20,7 @@ import {
 import { ArenaCanvas2D } from './components/ArenaCanvas2D'
 import { ArenaScene3D } from './components/ArenaScene3D'
 import { BenchmarkModal } from './components/BenchmarkModal'
+import { MLDiagnosticsModal } from './components/MLDiagnosticsModal'
 import { TelemetryCharts } from './components/TelemetryCharts'
 import type {
   ArenaMapData,
@@ -27,6 +29,7 @@ import type {
   EditTool,
   FaultOption,
   HistoryPoint,
+  MLMetricsResponse,
   PresetOption,
   TelemetryData,
   ViewMode,
@@ -57,6 +60,11 @@ function toHistoryPoint(t: TelemetryData): HistoryPoint {
     iq_a: t.motor.iq_a,
     pack_voltage_v: t.battery.pack_voltage_v,
     soc_pct: t.battery.soc_pct,
+    soc_ekf_pct: t.ekf?.soc_ekf_pct ?? t.battery.soc_pct,
+    soc_coulomb_pct: t.ekf?.soc_coulomb_pct ?? t.battery.soc_pct,
+    err_ekf_m: t.ekf?.err_ekf_m ?? 0,
+    err_odom_m: t.ekf?.err_odom_m ?? 0,
+    r0_ekf_mohm: t.ekf?.r0_ekf_mohm ?? 65,
     motor_temp_c: t.motor.temp_c,
     batt_temp_c: t.battery.temp_c,
     grade_pct: t.pose.grade_pct,
@@ -76,12 +84,14 @@ export default function App() {
   const [tool, setTool] = useState<EditTool>('obstacle')
   const [viewMode, setViewMode] = useState<ViewMode>('2d')
   const [showLidar, setShowLidar] = useState(true)
+  const [showEKF, setShowEKF] = useState(true)
 
   const [selectedFault, setSelectedFault] = useState('none')
   const [faultSeverity, setFaultSeverity] = useState(0.75)
 
   const [benchResult, setBenchResult] = useState<BenchmarkResult | null>(null)
   const [benchLoading, setBenchLoading] = useState(false)
+  const [mlModalData, setMlModalData] = useState<MLMetricsResponse | null>(null)
   const [trainLoading, setTrainLoading] = useState(false)
   const [trainMsg, setTrainMsg] = useState<string | null>(null)
 
@@ -91,7 +101,6 @@ export default function App() {
   const pushTelemetry = useCallback((t: TelemetryData) => {
     setTelemetry(t)
     if (t.t < lastHistTimeRef.current) {
-      // Simulation was reset
       lastHistTimeRef.current = t.t
       setHistory([toHistoryPoint(t)])
       return
@@ -100,12 +109,11 @@ export default function App() {
       lastHistTimeRef.current = t.t
       setHistory((prev) => {
         const next = [...prev, toHistoryPoint(t)]
-        return next.length > 160 ? next.slice(next.length - 160) : next
+        return next.length > 180 ? next.slice(next.length - 180) : next
       })
     }
   }, [])
 
-  // Fetch presets once
   useEffect(() => {
     fetch('/api/presets')
       .then((r) => r.json())
@@ -116,19 +124,16 @@ export default function App() {
       .catch(() => {})
   }, [])
 
-  // Connect WebSocket telemetry stream with automatic reconnection
   useEffect(() => {
     let closedByUser = false
     let retryTimer: number | null = null
 
     const connect = () => {
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
-      const wsUrl = `${protocol}://${window.location.host}/ws/sim`
-      const ws = new WebSocket(wsUrl)
+      const ws = new WebSocket(`${protocol}://${window.location.host}/ws/sim`)
       wsRef.current = ws
 
       ws.onopen = () => setConnected(true)
-
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data)
@@ -138,14 +143,10 @@ export default function App() {
           // ignore malformed packet
         }
       }
-
       ws.onclose = () => {
         setConnected(false)
-        if (!closedByUser) {
-          retryTimer = window.setTimeout(connect, 1800)
-        }
+        if (!closedByUser) retryTimer = window.setTimeout(connect, 1800)
       }
-
       ws.onerror = () => ws.close()
     }
 
@@ -253,35 +254,35 @@ export default function App() {
     }
   }
 
+  const openMLMetrics = async () => {
+    const res = await fetch('/api/ml/metrics')
+    if (res.ok) setMlModalData(await res.json())
+  }
+
   const statusClass = !connected
     ? 'offline'
-    : telemetry?.arrived
+    : telemetry?.mission_state === 'CC_CV_CHARGE'
       ? 'arrived'
-      : telemetry?.running
-        ? 'running'
-        : 'paused'
+      : telemetry?.arrived
+        ? 'arrived'
+        : telemetry?.running
+          ? 'running'
+          : 'paused'
 
-  const statusLabel = !connected
-    ? 'CONNECTING'
-    : telemetry?.arrived
-      ? 'ARRIVED'
-      : telemetry?.running
-        ? 'RUNNING'
-        : 'PAUSED'
-
+  const statusLabel = !connected ? 'CONNECTING' : (telemetry?.mission_state ?? (telemetry?.running ? 'RUNNING' : 'PAUSED'))
   const health = telemetry?.ai_health
+  const fc = telemetry?.forecast
 
   return (
     <div className="app-shell">
-      {/* Top Header Bar */}
       <header className="topbar">
         <div className="brand">
           <div className="brand-icon">
             <Zap size={18} />
           </div>
           <div>
-            <h1>AMR / Traction-Drive Digital Twin</h1>
-            <div className="brand-sub">Mechanical Dynamics • PMSM FOC • 1-RC Li-ion BMS • A* &amp; Eco-MPC • AI Health</div>
+            <h1>AMR / Traction-Drive Digital Twin v2</h1>
+            <div className="brand-sub">Dual EKF • DWA &amp; CC-CV Dock • PID vs Eco-MPC vs RL (PPO) • LSTM Thermal &amp; AI</div>
           </div>
         </div>
 
@@ -317,6 +318,12 @@ export default function App() {
             >
               Eco-MPC
             </button>
+            <button
+              className={telemetry?.controller === 'ppo_rl' ? 'active' : ''}
+              onClick={() => sendControl({ controller: 'ppo_rl' as ControllerMode })}
+            >
+              RL (PPO)
+            </button>
           </div>
 
           <div className="segmented" role="group" aria-label="Simulation speed">
@@ -344,16 +351,21 @@ export default function App() {
           <button className="btn" onClick={() => sendControl({ action: 'reset' })} title="Reset mission">
             <RotateCcw size={13} />
           </button>
+          <button
+            className="btn"
+            onClick={() => sendControl({ action: 'drain_soc' })}
+            title="Drop SOC to 23% to demo autonomous return-to-dock & CC-CV fast charging"
+          >
+            <BatteryCharging size={13} /> Dock &amp; Charge
+          </button>
           <button className="btn btn-accent" onClick={handleBenchmark} disabled={benchLoading || !connected}>
             <BarChart3 size={13} />
-            {benchLoading ? 'Running…' : 'Benchmark'}
+            {benchLoading ? 'Running…' : '3-Way Benchmark'}
           </button>
         </div>
       </header>
 
-      {/* Main Layout */}
       <div className="workspace">
-        {/* Left Sidebar: Map Tools, Fault Injector, AI Monitor */}
         <aside className="sidebar">
           <div className="card">
             <div className="card-title">
@@ -385,7 +397,6 @@ export default function App() {
                 <Eraser size={13} /> Erase Obstacle / Ramp
               </button>
             </div>
-            <p className="hint-text">Click anywhere inside the 2D arena canvas to place obstacles, slopes, or move the A* goal live.</p>
           </div>
 
           <div className="card">
@@ -430,17 +441,17 @@ export default function App() {
           <div className="card">
             <div className="card-title">
               <span className="card-title-left">
-                <Cpu size={13} /> AI Health Monitor
+                <Cpu size={13} /> AI Health &amp; Forecast
               </span>
               {health && <span className={`health-badge ${health.status}`}>{health.status}</span>}
             </div>
 
             <div style={{ fontSize: 12.5, fontWeight: 600 }}>{health?.label ?? 'Waiting for telemetry…'}</div>
             <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2, fontFamily: 'var(--mono)' }}>
-              Confidence: {health?.confidence_pct?.toFixed(1) ?? '--'}% • Mode: {health?.model_mode ?? 'init'}
+              Conf: {health?.confidence_pct?.toFixed(1) ?? '--'}% • {health?.model_mode ?? 'init'}
             </div>
 
-            <div style={{ marginTop: 9 }}>
+            <div style={{ marginTop: 8 }}>
               <div className="slider-head">
                 <span>Anomaly Score</span>
                 <span>{((health?.anomaly_score ?? 0) * 100).toFixed(0)}%</span>
@@ -461,18 +472,31 @@ export default function App() {
               </div>
             </div>
 
+            <div className="forecast-box">
+              <div className="forecast-head">
+                <span>+30 s Thermal &amp; RUL Forecast</span>
+                <span className={fc?.overheat_risk === 'HIGH' ? 'text-rose' : fc?.overheat_risk === 'MODERATE' ? 'text-amber' : 'text-emerald'}>
+                  {fc?.overheat_risk ?? 'LOW'}
+                </span>
+              </div>
+              <div style={{ fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', justifyContent: 'space-between' }}>
+                <span>Motor: {fc?.motor_temp_pred_c?.toFixed(1) ?? '--'} °C</span>
+                <span>RUL: {fc?.thermal_rul_min != null ? (fc.thermal_rul_min >= 99 ? '>99 m' : `${fc.thermal_rul_min.toFixed(1)} m`) : '--'}</span>
+              </div>
+            </div>
+
             <div className="residual-grid">
               <div className="residual-item">
-                <div className="residual-k">Force Residual</div>
-                <div className="residual-v">{health?.residuals?.force_res_n?.toFixed(1) ?? '--'} N</div>
+                <div className="residual-k">EKF R₀ Est.</div>
+                <div className="residual-v">{telemetry?.ekf?.r0_ekf_mohm?.toFixed(0) ?? '--'} mΩ</div>
               </div>
               <div className="residual-item">
-                <div className="residual-k">R₀ Est.</div>
-                <div className="residual-v">{health?.residuals?.r0_proxy_mohm?.toFixed(0) ?? '--'} mΩ</div>
-              </div>
-              <div className="residual-item">
-                <div className="residual-k">Rₛ Est.</div>
+                <div className="residual-k">Rₛ Proxy</div>
                 <div className="residual-v">{health?.residuals?.rs_proxy_mohm?.toFixed(0) ?? '--'} mΩ</div>
+              </div>
+              <div className="residual-item">
+                <div className="residual-k">Force Res.</div>
+                <div className="residual-v">{health?.residuals?.force_res_n?.toFixed(0) ?? '--'} N</div>
               </div>
               <div className="residual-item">
                 <div className="residual-k">I Bias</div>
@@ -480,15 +504,14 @@ export default function App() {
               </div>
             </div>
 
-            <button
-              className="btn"
-              style={{ width: '100%', justifyContent: 'center', marginTop: 10 }}
-              onClick={handleTrainML}
-              disabled={trainLoading || !connected}
-            >
-              <Activity size={13} />
-              {trainLoading ? 'Training RF Model (~8s)…' : 'Train Random Forest Detector'}
-            </button>
+            <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
+              <button className="btn" style={{ flex: 1, justifyContent: 'center' }} onClick={handleTrainML} disabled={trainLoading || !connected}>
+                <Activity size={12} /> {trainLoading ? 'Training…' : 'Train RF'}
+              </button>
+              <button className="btn btn-accent" style={{ flex: 1, justifyContent: 'center' }} onClick={openMLMetrics} disabled={!connected}>
+                Matrix
+              </button>
+            </div>
             {trainMsg && (
               <div style={{ marginTop: 6, fontSize: 10.5, color: 'var(--emerald)', fontFamily: 'var(--mono)' }}>
                 {trainMsg}
@@ -497,36 +520,36 @@ export default function App() {
           </div>
         </aside>
 
-        {/* Center + Right: KPIs, 2D/3D Viewport, Telemetry Charts */}
         <main className="main-col">
-          {/* Live KPI Strip */}
           <div className="kpi-strip">
             <div className="kpi-tile">
-              <div className="kpi-label">Battery SOC</div>
-              <div className="kpi-value text-emerald">{telemetry ? `${telemetry.battery.soc_pct.toFixed(1)}%` : '--'}</div>
+              <div className="kpi-label">True / EKF SOC</div>
+              <div className="kpi-value text-emerald">
+                {telemetry ? `${telemetry.battery.soc_pct.toFixed(1)}%` : '--'}
+              </div>
               <div className="kpi-sub">
-                {telemetry ? `${telemetry.battery.pack_voltage_v.toFixed(1)} V • SOH ${telemetry.battery.soh_pct.toFixed(0)}%` : '13S Li-ion'}
+                {telemetry ? `EKF ${telemetry.ekf.soc_ekf_pct.toFixed(1)}% • Err ${telemetry.ekf.soc_err_ekf_pct.toFixed(1)}%` : 'Dual EKF'}
+              </div>
+            </div>
+            <div className="kpi-tile">
+              <div className="kpi-label">EKF vs Odom Error</div>
+              <div className="kpi-value text-purple">{telemetry ? `${telemetry.ekf.err_ekf_m.toFixed(2)} m` : '--'}</div>
+              <div className="kpi-sub">
+                {telemetry ? `Odom drift ${telemetry.ekf.err_odom_m.toFixed(2)} m` : 'Sensor fusion'}
               </div>
             </div>
             <div className="kpi-tile">
               <div className="kpi-label">Efficiency</div>
               <div className="kpi-value text-cyan">{telemetry ? `${telemetry.kpis.wh_per_km.toFixed(0)} Wh/km` : '--'}</div>
               <div className="kpi-sub">
-                {telemetry ? `Avg drive ${telemetry.kpis.avg_efficiency_pct.toFixed(1)}%` : 'Net energy/dist'}
+                {telemetry ? `Drive ${telemetry.kpis.avg_efficiency_pct.toFixed(1)}%` : 'Net energy/dist'}
               </div>
             </div>
             <div className="kpi-tile">
               <div className="kpi-label">Regen Recovered</div>
               <div className="kpi-value text-emerald">{telemetry ? `${telemetry.kpis.energy_regen_wh.toFixed(2)} Wh` : '--'}</div>
               <div className="kpi-sub">
-                {telemetry ? `Used ${telemetry.kpis.energy_discharged_wh.toFixed(2)} Wh` : 'Braking & hills'}
-              </div>
-            </div>
-            <div className="kpi-tile">
-              <div className="kpi-label">Speed / Grade</div>
-              <div className="kpi-value text-purple">{telemetry ? `${telemetry.pose.v.toFixed(2)} m/s` : '--'}</div>
-              <div className="kpi-sub">
-                {telemetry ? `Grade ${telemetry.pose.grade_pct > 0 ? '+' : ''}${telemetry.pose.grade_pct.toFixed(1)}%` : 'Longitudinal'}
+                {telemetry ? `Used ${telemetry.kpis.energy_discharged_wh.toFixed(2)} Wh` : 'Hills & braking'}
               </div>
             </div>
             <div className="kpi-tile">
@@ -535,19 +558,18 @@ export default function App() {
                 {telemetry ? `${telemetry.motor.temp_c.toFixed(1)} °C` : '--'}
               </div>
               <div className="kpi-sub">
-                {telemetry ? `${telemetry.motor.rpm.toFixed(0)} RPM • ${telemetry.motor.torque_nm.toFixed(2)} Nm` : 'PMSM winding'}
+                {telemetry ? `${telemetry.motor.rpm.toFixed(0)} RPM • ${telemetry.pose.grade_pct > 0 ? '+' : ''}${telemetry.pose.grade_pct.toFixed(1)}%` : 'PMSM winding'}
               </div>
             </div>
             <div className="kpi-tile">
               <div className="kpi-label">Distance / Time</div>
               <div className="kpi-value">{telemetry ? `${telemetry.kpis.distance_m.toFixed(1)} m` : '--'}</div>
               <div className="kpi-sub">
-                {telemetry ? `t = ${telemetry.t.toFixed(1)} s • RMS ${telemetry.kpis.tracking_error_rms_m.toFixed(2)} m` : 'Mission'}
+                {telemetry ? `t = ${telemetry.t.toFixed(1)} s • ${telemetry.dock.phase !== 'IDLE' ? `Dock: ${telemetry.dock.phase}` : `v = ${telemetry.pose.v.toFixed(2)} m/s`}` : 'Mission'}
               </div>
             </div>
           </div>
 
-          {/* 2D / 3D Digital Twin Viewport */}
           <div className="card viewport-card">
             <div className="viewport-bar">
               <div className="legend">
@@ -555,29 +577,44 @@ export default function App() {
                   <span className="swatch" style={{ background: '#22d3ee' }} /> Motoring
                 </span>
                 <span className="legend-item">
-                  <span className="swatch" style={{ background: '#10b981' }} /> Regen
+                  <span className="swatch" style={{ background: '#10b981' }} /> Regen / Dock
                 </span>
                 <span className="legend-item">
-                  <span className="swatch" style={{ background: '#a78bfa' }} /> A* Path
+                  <span className="swatch" style={{ background: '#f59e0b' }} /> Forklift / Odom
                 </span>
                 <span className="legend-item">
-                  <span className="swatch" style={{ background: '#d97706' }} /> Uphill
-                </span>
-                <span className="legend-item">
-                  <span className="swatch" style={{ background: '#059669' }} /> Downhill
+                  <span className="swatch" style={{ background: '#e879f9' }} /> EKF Pose
                 </span>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <button className={`btn ${showLidar ? 'btn-accent' : ''}`} style={{ padding: '4px 9px', fontSize: 11 }} onClick={() => setShowLidar((s) => !s)}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  className={`btn ${telemetry?.dynamic_enabled ? 'btn-accent' : ''}`}
+                  style={{ padding: '4px 8px', fontSize: 10.5 }}
+                  onClick={() => sendControl({ dynamic_enabled: !(telemetry?.dynamic_enabled ?? true) })}
+                >
+                  Traffic {telemetry?.dynamic_enabled ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  className={`btn ${showEKF ? 'btn-accent' : ''}`}
+                  style={{ padding: '4px 8px', fontSize: 10.5 }}
+                  onClick={() => setShowEKF((s) => !s)}
+                >
+                  EKF {showEKF ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  className={`btn ${showLidar ? 'btn-accent' : ''}`}
+                  style={{ padding: '4px 8px', fontSize: 10.5 }}
+                  onClick={() => setShowLidar((s) => !s)}
+                >
                   LiDAR {showLidar ? 'ON' : 'OFF'}
                 </button>
                 <div className="segmented" role="group" aria-label="Viewport dimension">
                   <button className={viewMode === '2d' ? 'active' : ''} onClick={() => setViewMode('2d')}>
-                    2D Top-Down
+                    2D
                   </button>
                   <button className={viewMode === '3d' ? 'active' : ''} onClick={() => setViewMode('3d')}>
-                    3D View
+                    3D
                   </button>
                 </div>
               </div>
@@ -585,23 +622,30 @@ export default function App() {
 
             {mapData && telemetry ? (
               viewMode === '2d' ? (
-                <ArenaCanvas2D map={mapData} telemetry={telemetry} tool={tool} showLidar={showLidar} onMapClick={handleMapClick} />
+                <ArenaCanvas2D
+                  map={mapData}
+                  telemetry={telemetry}
+                  tool={tool}
+                  showLidar={showLidar}
+                  showEKF={showEKF}
+                  onMapClick={handleMapClick}
+                />
               ) : (
                 <ArenaScene3D map={mapData} telemetry={telemetry} showLidar={showLidar} />
               )
             ) : (
               <div className="canvas-frame" style={{ display: 'grid', placeItems: 'center', color: 'var(--muted)' }}>
-                Waiting for simulation backend at <code>/ws/sim</code>… Start <code>start.bat</code> or <code>uvicorn main:app</code>.
+                Waiting for simulation backend at <code>/ws/sim</code>…
               </div>
             )}
           </div>
 
-          {/* Live Multi-Domain Telemetry Charts */}
           <TelemetryCharts history={history} />
         </main>
       </div>
 
       {benchResult && <BenchmarkModal result={benchResult} onClose={() => setBenchResult(null)} />}
+      {mlModalData && <MLDiagnosticsModal data={mlModalData} onClose={() => setMlModalData(null)} />}
     </div>
   )
 }
