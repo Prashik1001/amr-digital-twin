@@ -7,12 +7,15 @@ from ml.forecaster import ThermalRULForecaster
 from sim.battery_ecm import BatteryPackECM
 from sim.charging_dock import FastChargingDock
 from sim.config import AMRConfig
+from sim.doe_rd import run_doe_sweep
 from sim.ekf import BMSEKF, LocalizationEKF
 from sim.engine import DigitalTwinEngine
 from sim.faults import FaultState, FaultType
 from sim.lidar_map import ArenaMap
 from sim.pmsm_foc import PMSMDriveFOC
 from sim.planner import plan_astar
+from sim.production import ProductionTracker
+from sim.safety import SafetySupervisor
 
 
 def test_battery_discharge_and_regen_sign() -> None:
@@ -120,3 +123,32 @@ def test_fault_detector_and_thermal_forecaster() -> None:
 
     fc = ThermalRULForecaster(engine.cfg).forecast(list(engine.feature_buffer), horizon_s=30.0)
     assert fc["motor_temp_pred_c"] >= engine.motor.temp_c - 0.5
+
+
+def test_production_oee_and_spc_tracking() -> None:
+    pt = ProductionTracker(takt_time_s=34.0)
+    pt.reset("warehouse")
+    for i in range(4):
+        pt.tick(26.0, is_running=True, is_stopped_fault=False, is_charging=False)
+        pt.record_cycle(26.0 * (i + 1), 18.0 * (i + 1), 52.0, fault_active=False, tracking_err_rms_m=0.12)
+    snap = pt.snapshot(72.0, 104.0)
+    assert snap["total_cycles"] == 4
+    assert 0.0 < snap["oee_pct"] <= 100.0
+    assert snap["spc"]["ucl"] > snap["spc"]["mean"]
+
+
+def test_safety_estop_and_thermal_derating() -> None:
+    sup = SafetySupervisor()
+    sup.evaluate(10.0, motor_temp_c=95.0, batt_temp_c=35.0, soc_pct=70.0, fault_type="none", fault_severity=0.0, avoiding_dynamic=False, in_qa_zone=False)
+    assert 0.3 <= sup.derating_factor < 1.0
+    sup.trigger_estop(12.0)
+    assert sup.estop_latched and sup.trip_active
+    assert sup.reset_interlocks(15.0, motor_temp_c=40.0, batt_temp_c=30.0)
+    assert not sup.estop_latched
+
+
+def test_rd_doe_sweep_and_pareto() -> None:
+    res = run_doe_sweep(preset="grade_test", num_samples=12)
+    assert res["num_runs"] == 12
+    assert len(res["pareto_front"]) >= 1
+    assert len(res["sensitivities"]) == 4

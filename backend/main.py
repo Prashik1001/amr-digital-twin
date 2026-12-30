@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ml.fault_detector import FaultDetector
 from ml.forecaster import ThermalRULForecaster
+from sim.doe_rd import run_doe_sweep
 from sim.engine import DigitalTwinEngine
 from sim.faults import FAULT_LABELS, FaultType
 from sim.lidar_map import PRESETS
@@ -35,6 +38,7 @@ app.add_middleware(
 engine = DigitalTwinEngine(preset="warehouse")
 detector = FaultDetector()
 forecaster = ThermalRULForecaster(config=engine.cfg)
+last_doe_result: dict | None = None
 
 
 def _public_snapshot(snap: dict) -> dict:
@@ -214,6 +218,89 @@ def run_benchmark() -> dict:
 def train_ml_model() -> dict:
     metrics = detector.train(episodes=72)
     return {"status": "trained", "model_mode": detector.mode, "metrics": metrics}
+
+
+class AckRequest(BaseModel):
+    alarm_id: Optional[int] = None
+
+
+class DoERequest(BaseModel):
+    num_samples: int = Field(default=24, ge=12, le=48)
+    preset: Optional[str] = None
+
+
+@app.post("/api/safety/estop")
+def trigger_estop() -> dict:
+    engine.safety.trigger_estop(engine.sim_time_s)
+    engine.mission_state = "ESTOP"
+    engine.last_telemetry["mission_state"] = "ESTOP"
+    engine.last_telemetry["safety"] = engine.safety.to_dict()
+    return {"safety": engine.safety.to_dict(), "telemetry": _public_snapshot(engine.last_telemetry)}
+
+
+@app.post("/api/safety/reset")
+def reset_safety() -> dict:
+    ok = engine.safety.reset_interlocks(engine.sim_time_s, engine.motor.temp_c, engine.battery.temp_c)
+    if ok:
+        engine.mission_state = "NAVIGATE"
+        engine.running = True
+    engine.last_telemetry["safety"] = engine.safety.to_dict()
+    return {"ok": ok, "safety": engine.safety.to_dict(), "telemetry": _public_snapshot(engine.last_telemetry)}
+
+
+@app.post("/api/safety/ack")
+def ack_alarm(req: AckRequest) -> dict:
+    engine.safety.acknowledge(req.alarm_id)
+    engine.last_telemetry["safety"] = engine.safety.to_dict()
+    return {"safety": engine.safety.to_dict()}
+
+
+@app.post("/api/rd/doe")
+def run_rd_doe(req: DoERequest) -> dict:
+    global last_doe_result
+    preset = req.preset if req.preset in PRESETS else engine.arena.preset_name
+    last_doe_result = run_doe_sweep(preset=preset, num_samples=req.num_samples, base_cfg=engine.cfg)
+    return last_doe_result
+
+
+@app.get("/api/rd/doe/latest")
+def get_latest_doe() -> dict:
+    return last_doe_result if last_doe_result is not None else {"runs": [], "pareto_front": [], "sensitivities": []}
+
+
+@app.get("/api/export/telemetry.csv")
+def export_telemetry_csv():
+    rows = list(engine.telemetry_log)
+    buf = io.StringIO()
+    if rows:
+        writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    else:
+        buf.write("t,mission_state,controller\n")
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="amr_telemetry.csv"'},
+    )
+
+
+@app.get("/api/export/doe.csv")
+def export_doe_csv():
+    if last_doe_result is None or not last_doe_result.get("runs"):
+        raise HTTPException(status_code=404, detail="Run an R&D DoE sweep first.")
+    rows = last_doe_result["runs"]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+    writer.writeheader()
+    writer.writerows(rows)
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="amr_doe_study.csv"'},
+    )
 
 
 @app.websocket("/ws/sim")

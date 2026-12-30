@@ -39,6 +39,8 @@ def train_lstm(episodes: int = 60, epochs: int = 18) -> Path:
     print(f"Generating {episodes} thermal sequences from Digital Twin...")
     for ep in range(episodes):
         eng = DigitalTwinEngine(preset=presets[ep % len(presets)])
+        eng.production_loop = False
+        eng.auto_dock_enabled = False
         eng.reset(controller_mode="pid" if ep % 2 == 0 else "eco_mpc")
         ft = faults[ep % len(faults)]
         sev = 0.0 if ft == FaultType.NONE.value else float(rng.uniform(0.3, 1.0))

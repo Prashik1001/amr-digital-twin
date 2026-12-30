@@ -35,6 +35,8 @@ def generate_dataset(episodes: int = 120, output_csv: Path | None = None) -> Pat
         severity = 0.0 if fault_label == FaultType.NONE.value else float(rng.uniform(0.35, 1.0))
 
         engine = DigitalTwinEngine(preset=preset)
+        engine.production_loop = False
+        engine.auto_dock_enabled = False
         engine.reset(controller_mode=ctrl)
         engine.set_fault(fault_label, severity)
 

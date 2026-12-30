@@ -110,6 +110,35 @@ export const ArenaCanvas2D: React.FC<Props> = ({ map, telemetry, tool, showLidar
       ctx.fillText(`${r.grade_deg > 0 ? '+' : ''}${r.grade_deg.toFixed(1)}°`, cx, cy - rh / 2 + 12)
     }
 
+    // Factory Workcell Stations (CNC Load -> QA Inspect -> Dispatch)
+    if (telemetry.production?.stations) {
+      for (const st of telemetry.production.stations) {
+        const [sx, sy] = toPx(st.x, st.y)
+        ctx.save()
+        if (st.kind === 'qa') {
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.25)'
+          ctx.lineWidth = 1.2
+          ctx.setLineDash([4, 4])
+          ctx.beginPath()
+          ctx.arc(sx, sy, 3.0 * scale, 0, Math.PI * 2)
+          ctx.stroke()
+          ctx.setLineDash([])
+        }
+        ctx.fillStyle = st.kind === 'qa' ? 'rgba(245, 158, 11, 0.14)' : 'rgba(59, 130, 246, 0.14)'
+        ctx.strokeStyle = st.kind === 'qa' ? 'rgba(245, 158, 11, 0.65)' : 'rgba(96, 165, 250, 0.65)'
+        ctx.lineWidth = 1.2
+        ctx.beginPath()
+        ctx.arc(sx, sy, Math.max(8, 0.85 * scale), 0, Math.PI * 2)
+        ctx.fill()
+        ctx.stroke()
+        ctx.fillStyle = '#cbd5e1'
+        ctx.font = '700 9px ui-monospace, monospace'
+        ctx.textAlign = 'center'
+        ctx.fillText(st.label, sx, sy + Math.max(18, 1.3 * scale))
+        ctx.restore()
+      }
+    }
+
     // DC Fast-Charging Dock Pad
     const [dx, dy] = toPx(telemetry.dock.x, telemetry.dock.y)
     const isCharging = telemetry.mission_state === 'CC_CV_CHARGE'

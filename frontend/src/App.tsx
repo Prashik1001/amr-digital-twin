@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
+  AlertOctagon,
   BarChart3,
   BatteryCharging,
   Box,
   Cpu,
+  Download,
   Eraser,
+  Factory,
   Flag,
   Play,
   Pause,
@@ -21,11 +24,13 @@ import { ArenaCanvas2D } from './components/ArenaCanvas2D'
 import { ArenaScene3D } from './components/ArenaScene3D'
 import { BenchmarkModal } from './components/BenchmarkModal'
 import { MLDiagnosticsModal } from './components/MLDiagnosticsModal'
+import { PlantRDModal } from './components/PlantRDModal'
 import { TelemetryCharts } from './components/TelemetryCharts'
 import type {
   ArenaMapData,
   BenchmarkResult,
   ControllerMode,
+  DoEResult,
   EditTool,
   FaultOption,
   HistoryPoint,
@@ -92,6 +97,9 @@ export default function App() {
   const [benchResult, setBenchResult] = useState<BenchmarkResult | null>(null)
   const [benchLoading, setBenchLoading] = useState(false)
   const [mlModalData, setMlModalData] = useState<MLMetricsResponse | null>(null)
+  const [showPlantRD, setShowPlantRD] = useState(false)
+  const [doeResult, setDoeResult] = useState<DoEResult | null>(null)
+  const [doeLoading, setDoeLoading] = useState(false)
   const [trainLoading, setTrainLoading] = useState(false)
   const [trainMsg, setTrainMsg] = useState<string | null>(null)
 
@@ -259,6 +267,44 @@ export default function App() {
     if (res.ok) setMlModalData(await res.json())
   }
 
+  const handleRunDoE = async () => {
+    setDoeLoading(true)
+    try {
+      const res = await fetch('/api/rd/doe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ num_samples: 24 }),
+      })
+      if (res.ok) setDoeResult(await res.json())
+    } finally {
+      setDoeLoading(false)
+    }
+  }
+
+  const handleEstop = async () => {
+    const res = await fetch('/api/safety/estop', { method: 'POST' })
+    if (res.ok) {
+      const data = await res.json()
+      if (data.telemetry) pushTelemetry(data.telemetry)
+    }
+  }
+
+  const handleResetSafety = async () => {
+    const res = await fetch('/api/safety/reset', { method: 'POST' })
+    if (res.ok) {
+      const data = await res.json()
+      if (data.telemetry) pushTelemetry(data.telemetry)
+    }
+  }
+
+  const handleAckAlarm = async (id?: number) => {
+    await fetch('/api/safety/ack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ alarm_id: id ?? null }),
+    })
+  }
+
   const statusClass = !connected
     ? 'offline'
     : telemetry?.mission_state === 'CC_CV_CHARGE'
@@ -281,8 +327,8 @@ export default function App() {
             <Zap size={18} />
           </div>
           <div>
-            <h1>AMR / Traction-Drive Digital Twin v2</h1>
-            <div className="brand-sub">Dual EKF • DWA &amp; CC-CV Dock • PID vs Eco-MPC vs RL (PPO) • LSTM Thermal &amp; AI</div>
+            <h1>AMR / Smart-Factory Digital Twin v3</h1>
+            <div className="brand-sub">OEE &amp; SPC • R&amp;D DoE &amp; Pareto • ISO 3691-4 Safety • Dual EKF • PID/MPC/RL</div>
           </div>
         </div>
 
@@ -360,7 +406,26 @@ export default function App() {
           </button>
           <button className="btn btn-accent" onClick={handleBenchmark} disabled={benchLoading || !connected}>
             <BarChart3 size={13} />
-            {benchLoading ? 'Running…' : '3-Way Benchmark'}
+            {benchLoading ? 'Running…' : 'Benchmark'}
+          </button>
+          <button className="btn btn-accent" onClick={() => setShowPlantRD(true)} disabled={!connected}>
+            <Factory size={13} /> Plant &amp; R&amp;D
+            {(telemetry?.safety?.unacked_count ?? 0) > 0 && (
+              <span style={{ color: 'var(--amber)', fontFamily: 'var(--mono)', fontSize: 10 }}>
+                ({telemetry?.safety?.unacked_count})
+              </span>
+            )}
+          </button>
+          <a className="btn" href="/api/export/telemetry.csv" download="amr_telemetry.csv" style={{ textDecoration: 'none' }} title="Export telemetry CSV">
+            <Download size={13} /> CSV
+          </a>
+          <button
+            className={`btn btn-danger ${telemetry?.safety?.estop_latched ? 'latched' : ''}`}
+            onClick={telemetry?.safety?.estop_latched ? handleResetSafety : handleEstop}
+            title={telemetry?.safety?.estop_latched ? 'Reset Safety Interlocks' : 'Emergency Stop (STO)'}
+          >
+            <AlertOctagon size={13} />
+            {telemetry?.safety?.estop_latched ? 'RESET' : 'E-STOP'}
           </button>
         </div>
       </header>
@@ -562,10 +627,14 @@ export default function App() {
               </div>
             </div>
             <div className="kpi-tile">
-              <div className="kpi-label">Distance / Time</div>
-              <div className="kpi-value">{telemetry ? `${telemetry.kpis.distance_m.toFixed(1)} m` : '--'}</div>
+              <div className="kpi-label">OEE / Cycles</div>
+              <div className="kpi-value text-emerald">
+                {telemetry?.production ? `${telemetry.production.oee_pct.toFixed(1)}%` : '--'}
+              </div>
               <div className="kpi-sub">
-                {telemetry ? `t = ${telemetry.t.toFixed(1)} s • ${telemetry.dock.phase !== 'IDLE' ? `Dock: ${telemetry.dock.phase}` : `v = ${telemetry.pose.v.toFixed(2)} m/s`}` : 'Mission'}
+                {telemetry?.production
+                  ? `${telemetry.production.total_cycles} cycles • ${telemetry.production.throughput_uph.toFixed(0)} UPH`
+                  : 'Smart factory'}
               </div>
             </div>
           </div>
@@ -646,6 +715,19 @@ export default function App() {
 
       {benchResult && <BenchmarkModal result={benchResult} onClose={() => setBenchResult(null)} />}
       {mlModalData && <MLDiagnosticsModal data={mlModalData} onClose={() => setMlModalData(null)} />}
+      {showPlantRD && telemetry?.production && telemetry?.safety && (
+        <PlantRDModal
+          production={telemetry.production}
+          safety={telemetry.safety}
+          doeResult={doeResult}
+          doeLoading={doeLoading}
+          onRunDoE={handleRunDoE}
+          onEstop={handleEstop}
+          onResetSafety={handleResetSafety}
+          onAckAlarm={handleAckAlarm}
+          onClose={() => setShowPlantRD(false)}
+        />
+      )}
     </div>
   )
 }

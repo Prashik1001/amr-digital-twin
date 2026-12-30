@@ -198,6 +198,97 @@ export interface TelemetryData {
   lidar_points: [number, number][]
   ai_health?: AIHealth
   forecast?: ThermalForecast
+  production?: ProductionData
+  safety?: SafetyData
+}
+
+export interface WorkcellStation {
+  id: string
+  label: string
+  x: number
+  y: number
+  dwell_s: number
+  kind: string
+}
+
+export interface ProductionCycle {
+  cycle: number
+  t_end_s: number
+  cycle_time_s: number
+  wh_per_unit: number
+  peak_temp_c: number
+  qa_pass: boolean
+  out_of_control: boolean
+}
+
+export interface ProductionData {
+  availability_pct: number
+  performance_pct: number
+  quality_pct: number
+  oee_pct: number
+  takt_time_s: number
+  avg_cycle_s: number
+  takt_compliant: boolean
+  total_cycles: number
+  good_units: number
+  rework_units: number
+  throughput_uph: number
+  avg_wh_per_unit: number
+  downtime_s: number
+  mtbf_min: number
+  spc_violations: number
+  spc: {
+    count: number
+    mean: number
+    sigma: number
+    ucl: number
+    lcl: number
+  }
+  cycles: ProductionCycle[]
+  stations: WorkcellStation[]
+}
+
+export interface SafetyAlarm {
+  id: number
+  code: string
+  severity: 'INFO' | 'WARNING' | 'CRITICAL'
+  message: string
+  t_s: number
+  acked: boolean
+}
+
+export interface SafetyData {
+  estop_latched: boolean
+  trip_active: boolean
+  derating_pct: number
+  safety_zone_active: boolean
+  safety_speed_limit_mps: number
+  unacked_count: number
+  alarms: SafetyAlarm[]
+}
+
+export interface DoERunRow {
+  run_id: number
+  controller: string
+  payload_kg: number
+  gear_ratio: number
+  c_roll: number
+  r0_mohm: number
+  wh_per_km: number
+  trip_time_s: number
+  regen_wh: number
+  peak_motor_temp_c: number
+  avg_efficiency_pct: number
+  pareto_optimal: boolean
+}
+
+export interface DoEResult {
+  preset?: string
+  num_runs?: number
+  runs: DoERunRow[]
+  pareto_front: DoERunRow[]
+  sensitivities: { factor: string; corr: number; impact_pct: number }[]
+  best_design?: DoERunRow
 }
 
 export interface HistoryPoint {

@@ -18,6 +18,8 @@ from .faults import FaultState, FaultType
 from .lidar_map import ArenaMap
 from .pmsm_foc import PMSMDriveFOC
 from .planner import PathController, plan_astar
+from .production import ProductionTracker
+from .safety import SafetySupervisor
 
 
 class DigitalTwinEngine:
@@ -30,15 +32,19 @@ class DigitalTwinEngine:
         self.bms_ekf = BMSEKF(self.cfg)
         self.loc_ekf = LocalizationEKF()
         self.dock = FastChargingDock(self.cfg, x=3.2, y=19.8)
+        self.production = ProductionTracker(takt_time_s=34.0)
+        self.safety = SafetySupervisor()
         self.fault = FaultState(FaultType.NONE, 0.0)
         self.state = VehicleState()
         self.rng = np.random.default_rng(42)
 
+        self.production_loop = True
         self.dynamic_enabled = True
         self.dynamic_obstacles: List[DynamicObstacle] = []
-        self.mission_state = "NAVIGATE"  # NAVIGATE | AVOID | RETURN_TO_DOCK | CC_CV_CHARGE | ARRIVED
+        self.mission_state = "NAVIGATE"  # NAVIGATE | AVOID | RETURN_TO_DOCK | CC_CV_CHARGE | ESTOP | ARRIVED
         self.saved_goal: Tuple[float, float] = self.arena.goal
         self.auto_dock_enabled = True
+        self.telemetry_log: Deque[dict] = deque(maxlen=1200)
 
         self.path: List[Tuple[float, float]] = []
         self.trail: Deque[dict] = deque(maxlen=480)
@@ -95,6 +101,9 @@ class DigitalTwinEngine:
         self.bms_ekf.reset(self.battery.soc, init_soc_bias=0.09)
         self.loc_ekf.reset(sx, sy, syaw)
         self.dynamic_obstacles = build_dynamic_obstacles(self.arena.preset_name)
+        self.production.reset(self.arena.preset_name)
+        self.safety.reset()
+        self.telemetry_log.clear()
 
         if not keep_fault:
             self.fault = FaultState(FaultType.NONE, 0.0)
@@ -216,6 +225,7 @@ class DigitalTwinEngine:
             self.last_charge = chg
             self.sim_time_s += dt
             self.step_count += 1
+            self.production.tick(dt, is_running=True, is_stopped_fault=False, is_charging=True)
             # Update BMS EKF during charging (-I convention)
             bms_out = self.bms_ekf.step(-chg.charge_current_a, chg.pack_voltage_v, self.battery.soc, dt)
             self.motor.temp_c = max(self.cfg.ambient_temp_c, self.motor.temp_c - 0.12 * dt)
@@ -270,7 +280,21 @@ class DigitalTwinEngine:
             self.last_telemetry = snap
             return snap
 
-        if self.arrived:
+        if self.arrived and self.mission_state != "CC_CV_CHARGE":
+            return self.last_telemetry
+
+        # Handle latched E-Stop / Thermal Trip (STO safe stop)
+        if self.safety.trip_active:
+            self.state.v = max(0.0, self.state.v - 2.2 * dt)
+            self.mission_state = "ESTOP"
+            self.sim_time_s += dt
+            self.production.tick(dt, is_running=False, is_stopped_fault=True, is_charging=False)
+            self.last_telemetry["t"] = round(self.sim_time_s, 2)
+            self.last_telemetry["mission_state"] = "ESTOP"
+            self.last_telemetry["pose"]["v"] = round(self.state.v, 3)
+            self.last_telemetry["safety"] = self.safety.to_dict()
+            net_wh = max(0.0, self.battery.energy_discharged_wh - self.battery.energy_regen_wh)
+            self.last_telemetry["production"] = self.production.snapshot(net_wh, self.sim_time_s)
             return self.last_telemetry
 
         # Auto-dock if SOC falls below 25%
@@ -302,13 +326,32 @@ class DigitalTwinEngine:
         if self.mission_state != "RETURN_TO_DOCK":
             self.mission_state = "AVOID" if cmd.avoiding_dynamic else "NAVIGATE"
 
-        # 3. Mechanical traction demand at current slope
+        # 3. Safety Supervisor evaluation (ISO 3691-4 zone + thermal torque derating)
+        in_qa_zone = False
+        if self.production.stations:
+            qa = next((s for s in self.production.stations if s.kind == "qa"), None)
+            if qa is not None and math.hypot(self.state.x - qa.x, self.state.y - qa.y) < 3.2:
+                in_qa_zone = True
+
+        self.safety.evaluate(
+            sim_time_s=self.sim_time_s,
+            motor_temp_c=self.motor.temp_c,
+            batt_temp_c=self.battery.temp_c,
+            soc_pct=self.battery.soc * 100.0,
+            fault_type=self.fault.fault_type.value,
+            fault_severity=self.fault.severity,
+            avoiding_dynamic=cmd.avoiding_dynamic,
+            in_qa_zone=in_qa_zone,
+        )
+
+        # 4. Mechanical traction demand at current slope (respecting thermal derating)
         grade_deg = self.arena.grade_at(self.state.x, self.state.y, self.state.yaw)
         demand = compute_traction_demand(self.state.v, cmd.accel_cmd_mps2, grade_deg, self.cfg, self.fault)
+        derated_torque_cmd = demand.motor_torque_cmd_nm * self.safety.derating_factor
 
-        # 4. Electrical PMSM FOC drive step
+        # 5. Electrical PMSM FOC drive step
         v_bus_est = self.battery.estimate_ocv() - self.battery.v_rc
-        motor_out = self.motor.step(demand.motor_torque_cmd_nm, demand.motor_omega_rps, v_bus_est, dt, self.fault)
+        motor_out = self.motor.step(derated_torque_cmd, demand.motor_omega_rps, v_bus_est, dt, self.fault)
 
         # 5. Battery 1-RC ECM step
         batt_out = self.battery.step(motor_out.elec_power_w, dt, self.fault)
@@ -340,17 +383,38 @@ class DigitalTwinEngine:
             self.state.x, self.state.y, self.state.yaw, self.state.v, self.state.yaw_rate, dt
         )
 
-        # Arrival / Dock check
+        # Arrival / Dock / Continuous Production Workcell Cycle
         goal_dist = math.hypot(self.arena.goal[0] - self.state.x, self.arena.goal[1] - self.state.y)
         if goal_dist < 0.7 and self.state.v < 0.45:
             if self.mission_state == "RETURN_TO_DOCK":
                 self.state.v = 0.0
                 self.mission_state = "CC_CV_CHARGE"
                 self.dock.phase = "CC"
+            elif self.production_loop and self.production.stations:
+                net_wh = max(0.0, self.battery.energy_discharged_wh - self.battery.energy_regen_wh)
+                rms_err = math.sqrt(self.tracking_err_sq_sum / max(1, self.step_count))
+                self.production.record_cycle(
+                    sim_time_s=self.sim_time_s,
+                    net_energy_wh=net_wh,
+                    peak_motor_temp_c=self.peak_motor_temp_c,
+                    fault_active=self.fault.fault_type != FaultType.NONE,
+                    tracking_err_rms_m=rms_err,
+                )
+                # Alternate continuously between dispatch goal and start station
+                sx, sy, _ = self.arena.start
+                if math.hypot(self.arena.goal[0] - sx, self.arena.goal[1] - sy) > 4.0:
+                    self.arena.goal = (sx, sy)
+                else:
+                    ship = self.production.stations[-1]
+                    self.arena.goal = (ship.x, ship.y)
+                self.saved_goal = self.arena.goal
+                self.replan()
             else:
                 self.arrived = True
                 self.mission_state = "ARRIVED"
                 self.state.v = 0.0
+
+        self.production.tick(dt, is_running=self.running, is_stopped_fault=self.safety.trip_active, is_charging=False)
 
         # Accumulate KPIs
         self.peak_motor_temp_c = max(self.peak_motor_temp_c, motor_out.temp_c)
@@ -421,6 +485,34 @@ class DigitalTwinEngine:
         )
         self.last_telemetry = snap
         self.feature_buffer.append(snap["raw_features"])
+        if self.step_count % 2 == 0:
+            self.telemetry_log.append(
+                {
+                    "t": snap["t"],
+                    "mission_state": snap["mission_state"],
+                    "controller": snap["controller"],
+                    "x": snap["pose"]["x"],
+                    "y": snap["pose"]["y"],
+                    "v_mps": snap["pose"]["v"],
+                    "grade_pct": snap["pose"]["grade_pct"],
+                    "torque_nm": snap["motor"]["torque_nm"],
+                    "rpm": snap["motor"]["rpm"],
+                    "id_a": snap["motor"]["id_a"],
+                    "iq_a": snap["motor"]["iq_a"],
+                    "pack_v": snap["battery"]["pack_voltage_v"],
+                    "current_a": snap["battery"]["current_a"],
+                    "power_kw": snap["battery"]["power_kw"],
+                    "soc_true_pct": snap["battery"]["soc_pct"],
+                    "soc_ekf_pct": snap["ekf"]["soc_ekf_pct"],
+                    "err_ekf_m": snap["ekf"]["err_ekf_m"],
+                    "err_odom_m": snap["ekf"]["err_odom_m"],
+                    "motor_temp_c": snap["motor"]["temp_c"],
+                    "batt_temp_c": snap["battery"]["temp_c"],
+                    "wh_per_km": snap["kpis"]["wh_per_km"],
+                    "oee_pct": snap["production"]["oee_pct"],
+                    "derating_pct": snap["safety"]["derating_pct"],
+                }
+            )
         return snap
 
     def _build_snapshot(
@@ -552,6 +644,8 @@ class DigitalTwinEngine:
                 "charge_current_a": self.last_charge.charge_current_a if self.last_charge and self.mission_state == "CC_CV_CHARGE" else 0.0,
                 "charge_power_kw": self.last_charge.charge_power_kw if self.last_charge and self.mission_state == "CC_CV_CHARGE" else 0.0,
             },
+            "production": self.production.snapshot(net_wh, self.sim_time_s),
+            "safety": self.safety.to_dict(),
             "dynamic_obstacles": [o.to_dict() for o in self.dynamic_obstacles] if self.dynamic_enabled else [],
             "forces": {
                 "traction_n": round(f_req, 1),
@@ -593,6 +687,7 @@ class DigitalTwinEngine:
             clone.arena.rebuild_grids()
             clone.dynamic_enabled = False  # deterministic apples-to-apples energy benchmark
             clone.auto_dock_enabled = False
+            clone.production_loop = False
             clone.set_fault(self.fault.fault_type.value, self.fault.severity)
             clone.reset(controller_mode=mode, keep_fault=True, keep_edits=True)
 
